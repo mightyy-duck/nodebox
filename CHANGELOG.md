@@ -2,6 +2,14 @@
 
 Each release's section is published as its patch notes (Box Launcher shows them before you update). Write one section per version, newest first, titled `## <version>`.
 
+## 0.3.1
+
+**Clearer architecture page**
+- Lane names and panel headings are plain sentence case, node text is larger, and the hints say what to click.
+- Findings can be opened with the keyboard, with a visible focus outline.
+- On a narrow window the findings panel moves under the diagram.
+- Buttons are named the same way everywhere: "Play story", "Copy as Mermaid", "Hide what changed".
+
 ## 0.3.0
 
 **Architecture on one page** (sidebar: "Architecture & diagnosis")
