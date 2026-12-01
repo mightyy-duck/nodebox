@@ -26,7 +26,13 @@ Other commands:
 |---|---|
 | `nodebox scan <dir> [--json]` | list routes, files, functions found |
 | `nodebox flow <dir> <text>` | print one flow as text |
-| `nodebox check <dir>` | check a hand-written `flows.json` against the code (exit 1 if stale) |
+| `nodebox check <dir> [--fix --yes]` | check a hand-written `flows.json` against the code (exit 1 if stale); suggests the new file when git knows the rename, `--fix --yes` rewrites those names |
+| `nodebox flow <dir> <text> [--format ascii\|sequence\|flowchart\|markdown]` | print one flow; Mermaid (sequence, flowchart) and markdown with `file:line` can be pasted as they are |
+| `nodebox structure <dir> <function> [--format class]` | inner functions and returned methods of a function (a factory) with line numbers, or as a Mermaid class diagram |
+| `nodebox trace <dir> <name>` | follow a NAME (token claim, env variable, header, key): where it is set, declared, read |
+| `nodebox keys <dir> <Type>` | the keys of a config type (interface / type alias) and every place each key is read |
+| `nodebox git <dir>` | branch, uncommitted / unpushed files and the route flows that pass through them (read-only git) |
+| `nodebox draft <dir> <text>` | a curated `flows.json` skeleton made from an auto flow |
 
 Only Node projects (a `package.json`) are supported. NodeBox only *reads* the code, so the project's own Node version does not matter: it understands Node 14-era CommonJS (`require`, `module.exports`, `exports.x`), ES modules, TypeScript and JSX, plus `engines.node` is shown. Today it understands Next.js (app and pages
 router), Express-style routes (`app.get(...)`), TypeScript path aliases, `"use client"`, and
@@ -45,7 +51,7 @@ Left: **Dataflow**, **Feature**, **Function**, **Route**.
 
 - **Route**: one item per `GET/POST/...` handler and the middleware. The flow starts at the UI code
   that calls the route (a `fetch("/api/...")` string), follows the call chain function by function,
-  and ends at the first database or cloud package it reaches (pg, mssql, @azure/cosmos, jose, ...).
+  and goes to the database or cloud package the request writes to, else the nearest one (pg, mssql, @azure/cosmos, jose, ...); all other ends are listed.
   Other packages it also reaches are chips: click one to follow that path instead.
 - **Feature**: one item per page, following the same way through `fetch` into the API.
 - **Function**: every exported function: who calls it, what it calls, down to a package.
@@ -56,8 +62,23 @@ The moving dot and the line use the icon colours (amber dot, coral to butter gra
 Sections (lanes): People/Dev machine, Browser/UI, Server, Data stores, External/cloud. Click a section
 header to list its steps with **file and function**. Click a step for details. Zoom with the buttons or `-` / `+`.
 
-Auto flows are a guess from the import graph (the shortest path to a data/cloud package). They are
-exact about files and functions, not about meaning. Meaning is what curated flows are for.
+Auto flows are read from the code, and every hop says how sure it is:
+
+- **exact**: an import that is used, a local call, a `fetch("/api/...")` string, or a wrapper called with a literal (`thingsFetch("stop")` reaches `/api/things/stop`).
+- **guess** (marked `~`): matched by name. `service.start()` is matched to the method `start` of a factory (`createService`) when the receiver name fits the factory or file name (`deps.directory.canActFor` fits `createSqlDirectory`); a wrapper that builds `/api/base/${x}` is matched to the routes under the base.
+
+What a flow shows besides the steps:
+
+- **Factories**: a function that returns an object of functions (`createX(deps) { return { a() {}, b: () => {} } }`) gives one node per returned method (`createX.a`, with file:line) and its private helpers, so they can be searched, have callers and callees, and show a Structure / class diagram. A factory is not treated as calling what its methods call: only the methods that run do.
+- **Several implementations** of one method (`createSqlDirectory.canActFor` and `createFakeDirectory.canActFor`) are listed as alternatives with the setting that chooses (`process.env.DIR === 'fake' ? ... : ...`).
+- **Data steps say what they do**: READ / WRITE (or CALL when it cannot be told, e.g. a stored procedure) with the operation and the name when it is a literal (Cosmos `upsert` / `create` / `delete` / `read` / `query`, SQL `select` / `insert` / `exec`, Supabase). The flow summary reads `reads: ... · writes: Cosmos upsert x1, Cosmos create x1`. The main line goes to what the request writes.
+- **Ends**: every package the flow reaches (not only the first), the status codes found in its files (`answers: 401, 403, 409`), and the environment variables read on the way.
+- **Layers**: `middleware` (when its `matcher` fits the route) and a patched `window.fetch` appear before the route.
+- **UI entry**: the caller is found through hooks and wrappers (`useMutation({ mutationFn: () => api("stop") })`); several callers are ranked by who uses the part of the hook that fits the route.
+- **Git** (read-only: `status`, `diff --name-only`, `rev-list`): steps whose file is uncommitted or not on the upstream branch are flagged, and tests that import a step's file are listed.
+- **Copy as** (buttons above the flow, or `nodebox flow --format`): ASCII, Mermaid sequence, Mermaid flowchart, markdown. Functions also have Structure, Class diagram and Where used.
+
+Matching is static, so a `guess` can still be wrong; an `exact` hop is a real use of the name in the code. Meaning is what curated flows are for.
 
 ## Curated flows (your own explanations)
 

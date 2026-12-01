@@ -6,6 +6,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { gitInfo, gitRenames } = require('./git');
 
 const KIND_OF_LANE = { you: 'user', ui: 'browser', srv: 'code', db: 'data', az: 'cloud' };
 const MAX_STEPS = 12;
@@ -217,25 +218,92 @@ class Flows {
   // ---------- one flow ----------
   get(id, opts = {}) {
     if (id.startsWith('c:')) return this.getCurated(id.slice(2));
-    if (id.startsWith('r:')) { const [mu, file, fn] = id.slice(2).split('|'); const sp = mu.indexOf(' '); return this.autoFlow(file + '::' + fn, { title: mu, sub: file, upstream: true, sink: opts.sink }); }
-    if (id.startsWith('p:')) { const [url, file] = id.slice(2).split('|'); return this.autoFlow(file + '::default', { title: 'Page ' + url, sub: file, upstream: false, sink: opts.sink }); }
-    if (id.startsWith('f:')) { const key = id.slice(2); return this.autoFlow(key, { title: key.split('::')[1] + '()', sub: key.split('::')[0], upstream: true, sink: opts.sink }); }
+    if (id.startsWith('r:')) { const [mu, file, fn] = id.slice(2).split('|'); const sp = mu.indexOf(' '); const route = this.model.routes.find((r) => r.method + ' ' + r.url === mu && r.file === file); const leaf = route ? route.url.split('/').filter(Boolean).pop() : null; return this.annotate(this.autoFlow(file + '::' + fn, { title: mu, sub: file, upstream: true, sink: opts.sink, leaf, route })); }
+    if (id.startsWith('p:')) { const [url, file] = id.slice(2).split('|'); return this.annotate(this.autoFlow(file + '::default', { title: 'Page ' + url, sub: file, upstream: false, sink: opts.sink })); }
+    if (id.startsWith('f:')) { const key = id.slice(2); return this.annotate(this.autoFlow(key, { title: key.split('::')[1] + '()', sub: key.split('::')[0], upstream: true, sink: opts.sink })); }
     return null;
+  }
+
+  /** git state and tests next to every step (read-only). */
+  gitState() {
+    const key = this.model.scannedAt;
+    if (!this._git || this._git.key !== key) this._git = { key, info: gitInfo(this.sc.root) };
+    return this._git.info;
+  }
+
+  testMap() {
+    const key = this.model.scannedAt;
+    if (this._tests && this._tests.key === key) return this._tests.map;
+    const map = new Map();
+    for (const fi of this.sc.files.values()) {
+      if (!this.sc.isTestFile(fi.rel) || fi.error) continue;
+      for (const imp of fi.imports) { const r = this.sc.resolve(fi.rel, imp.spec); if (r) { if (!map.has(r)) map.set(r, new Set()); map.get(r).add(fi.rel); } }
+    }
+    this._tests = { key, map };
+    return map;
+  }
+
+  annotate(flow) {
+    if (!flow) return flow;
+    const g = this.gitState(), tm = this.testMap();
+    const dirty = new Set(g.dirty), unpushed = new Set(g.unpushed);
+    let nd = 0, nu = 0;
+    for (const s of flow.steps) {
+      if (!s.file) continue;
+      if (dirty.has(s.file)) { s.changed = 'uncommitted'; nd++; } else if (unpushed.has(s.file)) { s.changed = 'not on ' + g.upstream; nu++; }
+      const t = tm.get(s.file); if (t) s.tests = [...t].slice(0, 6);
+    }
+    flow.git = g.ok ? { branch: g.branch, upstream: g.upstream, uncommitted: nd, unpushed: nu, workingTreeDirty: g.dirty.length } : null;
+    return flow;
   }
 
   staleCount(flow) { let n = 0; for (const s of flow.steps) if (this.refsOf(s).some((r) => !r.ok)) n++; return n; }
 
   refsOf(step) {
-    return (step.files || []).map(([file, fn]) => {
-      if (!file || file.startsWith('(') || file.startsWith('package:') ) return { file, fn, ok: true, missing: [] };
+    if (!this._renames || this._renames.key !== this.model.scannedAt) this._renames = { key: this.model.scannedAt, map: null };
+    const renames = () => (this._renames.map = this._renames.map || gitRenames(this.sc.root));
+    return (step.files || []).map(([file0, fn]) => {
+      const file = String(file0 || '').replace(/:\d+$/, '');
+      if (!file || file.startsWith('(') || file.startsWith('package:') ) return { file: file0, fn, ok: true, missing: [] };
       const abs = path.join(this.sc.root, file);
       let text = null;
-      try { const st = fs.statSync(abs); if (st.isDirectory()) return { file, fn, ok: true, missing: [] }; text = fs.readFileSync(abs, 'utf8'); } catch (_) { return { file, fn, ok: false, missing: ['(file not found)'] }; }
-      if (!/\.[cm]?[jt]sx?$/.test(file)) return { file, fn, ok: true, missing: [] };
+      try { const st = fs.statSync(abs); if (st.isDirectory()) return { file: file0, fn, ok: true, missing: [] }; text = fs.readFileSync(abs, 'utf8'); }
+      catch (_) { const nf = renames()[file]; return { file: file0, fn, ok: false, missing: ['(file not found)'], suggest: nf && fs.existsSync(path.join(this.sc.root, nf)) ? { file: nf, why: 'git renamed it' } : null }; }
+      if (!/\.[cm]?[jt]sx?$/.test(file)) return { file: file0, fn, ok: true, missing: [] };
       const names = [...String(fn).matchAll(/([A-Za-z_$][\w$]*)\(\)/g)].map((m) => m[1]);
       const missing = names.filter((n) => !text.includes(n));
-      return { file, fn, ok: missing.length === 0, missing };
+      // "a.b()" written in a step: b must exist as a method (of a factory) or a declaration somewhere in the project
+      for (const m of String(fn).matchAll(/([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\(\)/g)) {
+        const name = m[2];
+        const known = [...this.sc.files.values()].some((f) => f.decls && Object.keys(f.decls).some((d) => d === name || d.endsWith('.' + name)));
+        if (!known && !missing.includes(m[1] + '.' + name + '()') && !text.includes(name + '(')) missing.push(m[1] + '.' + name + '()');
+      }
+      let suggest = null;
+      if (missing.length) {
+        // the name may live in another file now (moved) or have become a method
+        const first = missing[0].replace(/\(\)$/, '').split('.').pop();
+        for (const f of this.sc.files.values()) if (f.rel !== file && f.decls && Object.keys(f.decls).some((d) => d === first || d.endsWith('.' + first))) { suggest = { file: f.rel, why: first + '() is declared in ' + f.rel }; break; }
+      }
+      return { file: file0, fn, ok: missing.length === 0, missing, suggest };
     });
+  }
+
+  /** Curated file text with each stale file path replaced by what git says it was renamed to (only `git renamed it` suggestions). */
+  fixCurated() {
+    if (!this.curatedFile) return null;
+    let raw = fs.readFileSync(this.curatedFile, 'utf8'); const done = [];
+    for (const c of this.curated.categories) for (const it of c.items) for (const st of it.steps) for (const r of this.refsOf(st)) {
+      if (!r.ok && r.suggest && r.suggest.why === 'git renamed it') {
+        const old = String(r.file).replace(/:\d+$/, ''), q = JSON.stringify(old);
+        if (raw.includes(q)) { raw = raw.split(q).join(JSON.stringify(r.suggest.file)); done.push([old, r.suggest.file]); }
+      }
+    }
+    return { raw, done: [...new Map(done.map((d) => [d[0], d])).values()] };
+  }
+
+  /** A curated-flow skeleton from an auto flow: a person edits the text instead of typing file names. */
+  draft(flow) {
+    return { name: this.model.name, laneNames: { you: 'PEOPLE', ui: 'BROWSER / UI', srv: 'SERVER', db: 'DATA STORES', az: 'CLOUD' }, categories: [{ name: 'Dataflow', items: [{ id: String(flow.title).toLowerCase().replace(/[^\w]+/g, '-').replace(/^-|-$/g, ''), title: flow.title, sub: 'TODO: one line about what this flow does', steps: flow.steps.map((s) => ({ kind: s.kind, t: s.t, d: s.d || 'TODO', detail: 'TODO', lane: s.lane, name: s.name || '', files: s.pkg ? [['package: ' + s.pkg, '']] : [[(s.file || '') , s.fn ? s.fn + '()' : '']] })) }] }] };
   }
 
   getCurated(id) {
@@ -251,7 +319,32 @@ class Flows {
   }
 
   // ---------- auto flows ----------
-  autoFlow(startId, { title, sub, upstream, sink: wantSink }) {
+  edgeConf(a, b) { const e = (this.model.graph.out.get(a) || []).find((x) => x.to === b); return e ? e.conf || 'exact' : 'exact'; }
+
+  /** Cheapest way from startId to everything it reaches: an exact hop costs 1, a guessed hop (name match, base url) costs 4. */
+  reach(startId) {
+    const g = this.model.graph;
+    const dist = new Map([[startId, 0]]), prev = new Map([[startId, null]]), hops = new Map([[startId, 0]]), done = new Set(), pq = [[0, startId]];
+    while (pq.length && done.size < 6000) {
+      let bi = 0; for (let i = 1; i < pq.length; i++) if (pq[i][0] < pq[bi][0]) bi = i;
+      const [d, cur] = pq.splice(bi, 1)[0];
+      if (done.has(cur)) continue;
+      done.add(cur);
+      const n = g.nodes.get(cur);
+      if (n && n.pkg) continue;
+      if (hops.get(cur) >= MAX_STEPS) continue;
+      for (const e of g.out.get(cur) || []) {
+        const nd = d + (e.conf === 'guess' ? (e.evidence === false ? 8 : 3) : 1);
+        if (!dist.has(e.to) || nd < dist.get(e.to)) { dist.set(e.to, nd); prev.set(e.to, cur); hops.set(e.to, hops.get(cur) + 1); pq.push([nd, e.to]); }
+      }
+    }
+    return { dist, prev, hops, done };
+  }
+
+  pathTo(r, target) { const p = []; for (let c = target; c; c = r.prev.get(c)) p.unshift(c); return p; }
+  pathConf(ids) { for (let i = 1; i < ids.length; i++) if (this.edgeConf(ids[i - 1], ids[i]) === 'guess') return 'guess'; return 'exact'; }
+
+  autoFlow(startId, { title, sub, upstream, sink: wantSink, leaf, route }) {
     const g = this.model.graph;
     { const [f0, fn0] = startId.split('::'); const real = fn0 !== '<module>' ? this.sc.resolveExport(f0, fn0) : null; if (real) startId = real.file + '::' + real.fn; }
     if (!g.nodes.has(startId)) {
@@ -259,42 +352,133 @@ class Flows {
       const [file, fn] = startId.split('::'); g.nodes.set(startId, { id: startId, file, fn });
     }
     const down = this.downPath(startId, wantSink);
-    const up = upstream ? this.upPath(startId) : [];
+    const up = upstream ? this.upPath(startId, leaf) : [];
     const ids = [...up, ...down.path].slice(0, MAX_STEPS + 3);
-    const steps = ids.map((id, i) => this.stepFor(id, { first: i === 0, entry: id === startId, prev: i > 0 ? ids[i - 1] : null }));
-    const note = down.sink ? `Ends at ${down.sink} (${down.hops} hops)` : 'No database or cloud package reached from here';
-    return { id: startId, title, sub: sub + ' · ' + note, auto: true, steps, sink: down.sink, others: down.others };
+    const steps = ids.map((id, i) => Object.assign(this.stepFor(id, { first: i === 0, entry: id === startId, prev: i > 0 ? ids[i - 1] : null }), { conf: i > 0 ? this.edgeConf(ids[i - 1], id) : 'exact' }));
+    // layers every matching request goes through before it reaches the route: patched fetch (client), middleware (server)
+    if (route && route.kind === 'api' && upstream) {
+      const layers = this.layersFor(route, up.length > 0);
+      steps.splice(Math.min(up.length, steps.length), 0, ...layers);
+    }
+    const ends = down.ends, ops = down.ops;
+    const note = down.sink ? `Ends at ${down.sink} (${down.hops} hops, ${down.conf})` + (ends.length > 1 ? ` · reaches ${[...new Set(ends.map((e) => e.pkg))].join(', ')}` : '') : 'No database or cloud package reached from here';
+    return { id: startId, title, sub: sub + ' · ' + note, auto: true, steps, sink: down.sink, others: down.others, conf: down.conf, ends, ops, summary: this.summaryOf(ops), alternatives: down.alternatives, settings: down.settings, outcomes: this.outcomesOf(down.reached) };
   }
 
   downPath(startId, wantSink) {
-    const g = this.model.graph;
-    const prev = new Map([[startId, null]]), depth = new Map([[startId, 0]]);
-    const q = [startId], sinks = [];
-    let deepest = startId, seen = 0;
-    while (q.length && seen++ < 6000) {
-      const cur = q.shift(), d = depth.get(cur), n = g.nodes.get(cur);
-      if (n && n.pkg) { sinks.push(cur); continue; }
-      if (d >= MAX_STEPS) continue;
-      for (const e of g.out.get(cur) || []) {
-        if (prev.has(e.to)) continue;
-        prev.set(e.to, cur); depth.set(e.to, d + 1); q.push(e.to);
-        if (depth.get(e.to) > depth.get(deepest) && depth.get(e.to) <= 6) deepest = e.to;
+    const g = this.model.graph, r = this.reach(startId);
+    const sinks = [...r.done].filter((id) => (g.nodes.get(id) || {}).pkg);
+    sinks.sort((a, b) => r.dist.get(a) - r.dist.get(b));
+    let deepest = startId;
+    for (const id of r.done) if (r.hops.get(id) > r.hops.get(deepest) && r.hops.get(id) <= 6) deepest = id;
+    // the main line goes to what the request DOES (a write), else to the nearest data/cloud package
+    let pick = (wantSink && sinks.find((s) => g.nodes.get(s).pkg === wantSink)) || null, fullPath = null;
+    if (!pick && !wantSink) {
+      let best = null;
+      for (const id of r.done) {
+        const [file, fn] = id.split('::'), meta = ((this.sc.files.get(file) || {}).fnMeta || {})[fn];
+        if (meta && meta.ops.some((o) => o.rw === 'W') && (!best || r.dist.get(id) < r.dist.get(best))) best = id;
+      }
+      if (best) {
+        const sub = this.reach(best), end = [...sub.done].filter((id) => (g.nodes.get(id) || {}).pkg).sort((a, b) => sub.dist.get(a) - sub.dist.get(b))[0];
+        const head = this.pathTo(r, best);
+        fullPath = end ? head.concat(this.pathTo(sub, end).slice(1)) : head;
+        pick = end || null;
       }
     }
-    const pick = (wantSink && sinks.find((s) => g.nodes.get(s).pkg === wantSink)) || sinks[0] || null;
-    const target = pick || deepest;
-    const path = []; for (let c = target; c; c = prev.get(c)) path.unshift(c);
-    const others = sinks.filter((s) => s !== pick).map((s) => g.nodes.get(s).pkg);
-    return { path, sink: pick ? g.nodes.get(pick).pkg : null, hops: path.length - 1, others: [...new Set(others)].slice(0, 8) };
+    if (!pick) pick = sinks[0] || null;
+    const path = fullPath || this.pathTo(r, pick || deepest);
+    const others = sinks.filter((s) => s !== pick).map((s) => g.nodes.get(s).pkg).filter((p) => !pick || p !== g.nodes.get(pick).pkg);
+    const reached = [...r.done].filter((id) => !(g.nodes.get(id) || {}).pkg);
+    // every end: the function that calls a data/cloud package, and how sure the path to it is
+    const ends = [];
+    for (const id of reached) for (const e of g.out.get(id) || []) {
+      const n = g.nodes.get(e.to);
+      if (n && n.pkg) { const p = this.pathTo(r, id); ends.push({ pkg: n.pkg, lane: n.lane, via: id, conf: this.pathConf(p), hops: p.length, path: p.concat(e.to) }); }
+    }
+    // operations (read / write, name) done by the functions on the way
+    const ops = [];
+    for (const id of reached) {
+      const [file, fn] = id.split('::'), fi = this.sc.files.get(file), meta = fi && fi.fnMeta && fi.fnMeta[fn];
+      if (!meta) continue;
+      const conf = this.pathConf(this.pathTo(r, id));
+      for (const o of meta.ops) ops.push(Object.assign({ file, fn, conf }, o));
+    }
+    // methods that have several implementations, and the setting that chooses
+    const alternatives = [];
+    const seenAlt = new Set();
+    for (const id of reached) for (const e of g.out.get(id) || []) {
+      if (e.type !== 'method') continue;
+      const impls = (g.out.get(id) || []).filter((x) => x.type === 'method' && x.label === e.label).map((x) => x.to);
+      const key = e.label + '>' + impls.slice().sort().join(',');
+      if (impls.length < 2 || seenAlt.has(key)) continue;
+      seenAlt.add(key);
+      const parents = new Set(impls.map((t) => t.split('::')[1].split('.')[0]));
+      let decided = null;
+      for (const rid of r.done) { const [f2, fn2] = rid.split('::'), m2 = ((this.sc.files.get(f2) || {}).fnMeta || {})[fn2]; for (const sw of (m2 && m2.switches) || []) if ([...sw.whenTrue, ...sw.whenFalse].some((c) => [...parents].some((p) => c.toLowerCase().includes(p.replace(/^create/i, '').toLowerCase()) || p === c))) decided = Object.assign({ file: f2, fn: fn2 }, sw); }
+      alternatives.push({ method: e.label, from: id, impls, decides: decided });
+    }
+    // settings (env variables) read on the way
+    const settings = new Map();
+    for (const id of reached) { const [file, fn] = id.split('::'), meta = ((this.sc.files.get(file) || {}).fnMeta || {})[fn]; for (const k of (meta && meta.env) || []) if (!settings.has(k)) settings.set(k, { name: k, file, fn }); }
+    const sinkNode = pick ? g.nodes.get(pick) : null;
+    return { path, sink: sinkNode ? sinkNode.pkg : null, hops: path.length - 1, conf: this.pathConf(path), others: [...new Set(others)].slice(0, 8), ends, ops, alternatives, settings: [...settings.values()].slice(0, 20), reached };
   }
 
-  upPath(startId) {
+  /** "reads: SQL (...) / writes: Cosmos upsert x1" */
+  summaryOf(ops) {
+    const label = (p) => (/cosmos/.test(p) ? 'Cosmos' : /^(mssql|pg|mysql2?|better-sqlite3|sqlite3|@vercel\/postgres|@neondatabase\/serverless)$/.test(p) ? 'SQL' : p);
+    const groups = { R: new Map(), W: new Map(), '?': new Map() };
+    const seen = new Set();
+    for (const o of ops) { const k = o.file + o.fn + o.op + o.line; if (seen.has(k)) continue; seen.add(k); const key = label(o.pkg) + ' ' + o.op; groups[o.rw].set(key, (groups[o.rw].get(key) || 0) + 1); }
+    const fmt = (m) => m.size ? [...m].map(([k, n]) => k + ' x' + n).join(', ') : 'none';
+    return { read: fmt(groups.R), write: fmt(groups.W), call: fmt(groups['?']), text: `reads: ${fmt(groups.R)} · writes: ${fmt(groups.W)} · other calls: ${fmt(groups['?'])}` };
+  }
+
+  /** Status codes a route can answer with, read from `status: N`, `{ status: N }`, a status table (STATUS.x) and `new Response(.., { status })`. */
+  outcomesOf(reached) {
+    const codes = new Map();
+    const files = new Set(reached.map((id) => id.split('::')[0]));
+    for (const f of files) {
+      const fi = this.sc.files.get(f); if (!fi) continue;
+      let text; try { text = fs.readFileSync(path.join(this.sc.root, f), 'utf8'); } catch (_) { continue; }
+      for (const m of text.matchAll(/\bstatus\s*[:=]\s*([1-5]\d\d)\b/g)) if (!codes.has(+m[1])) codes.set(+m[1], f);
+      for (const m of text.matchAll(/\b([A-Za-z_]+)\s*:\s*([45]\d\d)\b/g)) if (/status|code|http/i.test(text.slice(Math.max(0, m.index - 300), m.index)) && !codes.has(+m[2])) codes.set(+m[2], f);
+    }
+    return [...codes].sort((a, b) => a[0] - b[0]).map(([code, file]) => ({ code, file }));
+  }
+
+  /** Does middleware apply to this route? Returns the layer steps (patched fetch on the client, middleware on the server). */
+  layersFor(route, hasClient) {
+    const layers = [];
+    if (hasClient) {
+      for (const fi of this.sc.files.values()) for (const pch of fi.fetchPatches || []) { const st = this.stepFor(fi.rel + '::' + pch.fn, {}); layers.push(Object.assign(st, { layer: 'fetch patch', conf: 'exact', t: st.t + '  · window.fetch is patched', d: 'Every fetch() from the browser goes through this function first (adds the token).' })); break; }
+    }
+    const mw = this.model.routes.find((r) => r.kind === 'middleware');
+    if (mw) {
+      const fi = this.sc.files.get(mw.file);
+      const matchers = fi && fi.matcher;
+      const rx = (m) => new RegExp('^' + m.replace(/[.+?^${}|[\]\\]/g, '\\$&').replace(/:[A-Za-z_]+\*/g, '.*').replace(/:[A-Za-z_]+\\\+/g, '.+').replace(/:[A-Za-z_]+/g, '[^/]+').replace(/\(\.\*\)/g, '.*') + '/?$');
+      let applies = !matchers || !matchers.length;
+      if (!applies) { try { applies = matchers.some((m) => rx(m).test(route.url)); } catch (_) { applies = true; } }
+      if (applies) {
+        const [rf, rfn] = [mw.file, mw.fn];
+        const st = this.stepFor(rf + '::' + rfn, {});
+        layers.push(Object.assign(st, { layer: 'middleware', conf: 'exact', t: st.t + '  · middleware', d: 'Runs before the route' + (matchers && matchers.length ? ' (matcher ' + matchers.join(', ') + ').' : '.') }));
+      }
+    }
+    return layers;
+  }
+
+  upPath(startId, leaf) {
     const g = this.model.graph, seen = new Set([startId]), up = [];
+    const token = (from) => { if (!leaf || /^[:*]/.test(leaf)) return false; const [f, fn] = from.split('::'), fi = this.sc.files.get(f), meta = fi && fi.fnMeta && fi.fnMeta[fn]; return !!((meta && meta.props.includes(leaf)) || (fi && fi.fnUses[fn] && fi.fnUses[fn].has(leaf))); };
     let cur = startId;
     for (let level = 0; level < 3; level++) {
       const list = (g.rev.get(cur) || []).filter((r) => !seen.has(r.from) && !this.sc.isTestFile(r.from.split('::')[0]));
       if (!list.length) break;
-      const prefer = list.find((r) => r.type === 'fetch' && this.sc.laneOf(r.from.split('::')[0]) === 'ui') || list.find((r) => this.sc.laneOf(r.from.split('::')[0]) === 'ui') || list[0];
+      const score = (r) => (token(r.from) ? 8 : 0) + (r.conf === 'guess' ? 0 : 2) + (this.sc.laneOf(r.from.split('::')[0]) === 'ui' ? 4 : 0) + (r.type === 'fetch' ? 1 : 0);
+      let prefer = list[0]; for (const r of list) if (score(r) > score(prefer)) prefer = r;
       seen.add(prefer.from); up.unshift(prefer.from); cur = prefer.from;
     }
     return up;
@@ -307,7 +491,7 @@ class Flows {
       const callers = (g.rev.get(id) || []).slice(0, 4).map((r) => r.from.replace('::', ' → '));
       let hint = '';
       if (ctx && ctx.prev) { const [pf, pfn] = ctx.prev.split('::'); const h = ((this.sc.files.get(pf) || {}).hints || {})[pfn]; if (h && h.length) hint = [...new Set(h)].map((x) => x.replace(':', ' ')).join(', '); }
-      return { kind: KIND_OF_LANE[lane], lane, t: n.pkg, d: hint ? 'Touches: ' + hint : 'External package (' + (lane === 'db' ? 'data store client' : 'cloud / identity client') + ').', detail: 'External package ' + n.pkg + '.\n' + (hint ? 'Touches: ' + hint + '\n' : '') + 'Used by: ' + (callers.join(', ') || '—'), name: 'package ' + n.pkg, files: [['package: ' + n.pkg, hint ? hint : 'used by ' + (callers[0] || '—')]] };
+      return { ref: id, pkg: n.pkg, kind: KIND_OF_LANE[lane], lane, t: n.pkg, d: hint ? 'Touches: ' + hint : 'External package (' + (lane === 'db' ? 'data store client' : 'cloud / identity client') + ').', detail: 'External package ' + n.pkg + '.\n' + (hint ? 'Touches: ' + hint + '\n' : '') + 'Used by: ' + (callers.join(', ') || '—'), name: 'package ' + n.pkg, files: [['package: ' + n.pkg, hint ? hint : 'used by ' + (callers[0] || '—')]] };
     }
     const [file, fn] = id.split('::');
     const fi = this.sc.files.get(file) || { comment: '', decls: {}, lines: 0 };
@@ -321,7 +505,7 @@ class Flows {
     const detail = [text, hintList.length ? 'Touches: ' + hintList.join(', ') : '', fi.useServer ? 'Server action ("use server").' : '', outs.length ? 'Calls: ' + [...new Set(outs)].slice(0, 10).join(', ') : '', callers.length ? 'Called by: ' + callers.join(', ') : ''].filter(Boolean).join('\n');
     const others = Object.entries(fi.decls || {}).filter(([k, d]) => d.exported && k !== fn).map(([k]) => k + '()');
     const files = [[file + (fi.decls[fn] ? ':' + fi.decls[fn].line : ''), fn === '<module>' ? '(module level)' : t + (others.length ? '   · also in this file: ' + others.slice(0, 4).join(', ') + (others.length > 4 ? ' …' : '') : '')]];
-    return { kind: lane === 'ui' ? 'browser' : ((fi.useServer || this.model.routes.some((r) => r.file === file && r.fn === fn)) ? 'server' : 'code'), lane, t, d: (text || (outs.length ? 'Calls ' + [...new Set(outs)].slice(0, 4).join(', ') : 'Leaf function.')).slice(0, 120), detail, name: (fi.useServer ? 'server action · ' : '') + shortPath(file), files };
+    return { kind: lane === 'ui' ? 'browser' : ((fi.useServer || this.model.routes.some((r) => r.file === file && r.fn === fn)) ? 'server' : 'code'), lane, t, d: (text || (outs.length ? 'Calls ' + [...new Set(outs)].slice(0, 4).join(', ') : 'Leaf function.')).slice(0, 120), detail, name: (fi.useServer ? 'server action · ' : '') + shortPath(file), files, ref: id, file, fn, line: fi.decls[fn] ? fi.decls[fn].line : null, ops: ((fi.fnMeta || {})[fn] || {}).ops || [] };
   }
 }
 

@@ -115,6 +115,20 @@ function createServer(opts = {}) {
       if (!flows || !sc.model) return json(res, 503, { error: 'scanning' });
       return cached(req, res, req.url, () => flows.get(u.searchParams.get('id') || '', { sink: u.searchParams.get('sink') || undefined }));
     }
+    if (u.pathname === '/api/export' || u.pathname === '/api/structure' || u.pathname === '/api/trace') {
+      if (!flows || !sc.model) return json(res, 503, { error: 'scanning' });
+      const text = (t) => { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end(t); };
+      try {
+        const exp = require('./export');
+        if (u.pathname === '/api/export') { const f = flows.get(u.searchParams.get('id') || '', { sink: u.searchParams.get('sink') || undefined }); if (!f) return json(res, 404, { error: 'not found' }); return text(exp.render(f, u.searchParams.get('fmt') || 'ascii')); }
+        if (u.pathname === '/api/structure') { const st = exp.structureOf(sc, u.searchParams.get('name') || ''); if (!st) return json(res, 404, { error: 'not found' }); return text(u.searchParams.get('fmt') === 'class' ? exp.structureClassDiagram(st) : exp.structureAscii(st)); }
+        const name = u.searchParams.get('name') || '';
+        const hits = require('./trace').traceName(sc, name);
+        let role = '', out = [];
+        for (const h of hits) { if (h.role !== role) { role = h.role; out.push('', { set: 'SET / produced', declare: 'declared', read: 'READ / consumed', mention: 'mentioned' }[role]); } out.push(`  ${h.file}:${h.line}  ${h.fn}()  ${h.how}${h.test ? '  (test)' : ''}`); }
+        return text(hits.length ? name + out.join('\n') : '"' + name + '" is not found in the code.');
+      } catch (e) { return json(res, 400, { error: String(e.message || e) }); }
+    }
     if (u.pathname === '/api/rescan' && req.method === 'POST') { rescan([]); return json(res, 200, { ok: true }); }
     if (u.pathname === '/api/projects') {
       return json(res, 200, { current: root, recent: loadRecents().map((r) => Object.assign({}, r, { ok: checkProject(r.dir).ok })) });

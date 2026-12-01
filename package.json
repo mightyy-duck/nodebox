@@ -1,7 +1,7 @@
 {
   "name": "nodebox",
   "productName": "NodeBox",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Scan a Node project folder and explain it as animated flows: routes, files and functions, from browser to data. Local only, read-only, updates live.",
   "license": "MIT",
   "private": false,

@@ -428,10 +428,10 @@ function build(flow) {
     sty(el("circle", { cx: x + 19, cy: y + 21, r: 12.5 }, g), { fill: col });
     const nt = el("text", { x: x + 19, y: y + 26, "text-anchor": "middle", "font-size": 13.5, "font-weight": 800 }, g); nt.textContent = i + 1; sty(nt, { fill: "var(--num)" });
     const nm = el("text", { x: x + 39, y: y + 25, "font-size": 10.5, "font-family": "ui-monospace, Menlo, Consolas, monospace", "font-weight": 600 }, g); sty(nm, { fill: s.stale ? "var(--k-data)" : col });
-    const base = s.name || (KIND[s.kind] || KIND.code).name; LI.txt(nm, (s.stale ? "{{triangle-alert}} " : "") + (base.length > 27 ? base.slice(0, 26) + "…" : base));
+    const base = s.name || (KIND[s.kind] || KIND.code).name; LI.txt(nm, (s.stale ? "{{triangle-alert}} " : "") + (s.conf === "guess" ? "~ " : "") + (base.length > 27 ? base.slice(0, 26) + "…" : base));
     const tl = wrap(s.t, 26, 2);
     tl.forEach((ln, j) => { const t = el("text", { x: x + 14, y: y + 56 + j * 17, "font-size": 14.5, "font-weight": 700 }, g); t.textContent = ln; sty(t, { fill: "var(--title)" }); });
-    wrap(s.d || "", 37, 3).forEach((ln, j) => { const t = el("text", { x: x + 14, y: y + 56 + tl.length * 17 + 4 + j * 13.6, "font-size": 11 }, g); t.textContent = ln; sty(t, { fill: "var(--desc)" }); });
+    wrap(opsLine(s) + (s.d || ""), 37, 3).forEach((ln, j) => { const t = el("text", { x: x + 14, y: y + 56 + tl.length * 17 + 4 + j * 13.6, "font-size": 11 }, g); t.textContent = ln; sty(t, { fill: "var(--desc)" }); });
     g.addEventListener("click", () => { selectLane(null); jump(i); });
     return g;
   });
@@ -444,6 +444,8 @@ function fileRow(box, ref) {
   const b = document.createElement("span"); b.className = "fn"; b.textContent = ref.fn; if (ref.ok === false) b.dataset.missing = (ref.missing || []).join(", ");
   r.append(a, b); box.appendChild(r);
 }
+const opsLine = (s) => (s.ops && s.ops.length ? s.ops.slice(0, 2).map((o) => (o.rw === "R" ? "READ " : o.rw === "W" ? "WRITE " : "CALL ") + o.op).join(", ") + " · " : "");
+const extraLines = (s) => [s.layer ? "Layer: " + s.layer + " (runs for every matching request)." : "", s.conf === "guess" ? "~ Matched by name or by a base url, not by an exact call: a guess." : "", ...(s.ops || []).map((o) => (o.rw === "R" ? "READ " : o.rw === "W" ? "WRITE " : "CALL ") + o.op + (o.arg ? " " + o.arg : o.dyn ? " (named by " + o.dyn + ")" : "") + "  [" + o.pkg + ", line " + o.line + "]"), s.changed ? "Changed: " + s.changed + "." : "", s.tests && s.tests.length ? "Tests: " + s.tests.join(", ") : ""].filter(Boolean).join("\n");
 const refsOf = (s) => s.refs || (s.files || []).map(([file, fn]) => ({ file, fn, ok: true }));
 
 function selectLane(l) { laneSel = l; paint(); }
@@ -481,7 +483,7 @@ function paint() {
   info.innerHTML = `<div class="cols"><div><div class="k"></div><h3></h3><p></p></div><div class="files"><div class="k" style="color:#7d8bb0">Which file · which function</div></div></div>`;
   const k = info.querySelector(".k"); k.style.color = kc; k.textContent = `Step ${step + 1} of ${flow.steps.length} · ${laneName(flow, laneOf(flow, step))}`;
   info.querySelector("h3").textContent = s.t;
-  info.querySelector("p").textContent = s.detail || s.d || "";
+  const pp = info.querySelector("p"); pp.style.whiteSpace = "pre-line"; pp.textContent = [s.detail || s.d || "", extraLines(s)].filter(Boolean).join("\n\n");
   const fb = info.querySelector(".files"); refsOf(s).forEach((r) => fileRow(fb, r));
 }
 
@@ -607,6 +609,21 @@ async function select(id, cat, keep) {
     if (sink) { const b = document.createElement("span"); b.className = "chip"; LI.txt(b, "{{undo-2}} nearest"); b.onclick = () => { pendingSink = null; select(id, c, false); }; chips.appendChild(b); }
   }
   if (flow.auto) { const cb = document.createElement("span"); cb.className = "chip"; LI.txt(cb, "{{list-tree}} Full chain (all paths, foldable)"); cb.onclick = () => NodeChain.open(id); chips.appendChild(cb); }
+  const note = (txt, tip) => { const w = document.createElement("span"); w.textContent = txt; if (tip) w.title = tip; chips.appendChild(w); };
+  if (flow.auto) {
+    if (flow.summary && flow.summary.text && !/reads: none · writes: none · other calls: none/.test(flow.summary.text)) note(flow.summary.text, "Read and write calls found on the way (static: from the code)");
+    if (flow.outcomes && flow.outcomes.length) note("answers: " + flow.outcomes.map((o) => o.code).join(", "), "Status codes found in the files on this flow");
+    (flow.alternatives || []).forEach((a) => note(a.method + "(): " + a.impls.map((t) => t.split("::")[1].split(".")[0]).join(" | ") + (a.decides ? "  chosen by " + a.decides.cond : ""), "Several implementations; the setting decides"));
+    if (flow.settings && flow.settings.length) note("settings: " + flow.settings.slice(0, 6).map((x) => x.name).join(", ") + (flow.settings.length > 6 ? " …" : ""), "Environment variables read on this flow");
+    if (flow.git && (flow.git.uncommitted || flow.git.unpushed)) { const w = document.createElement("span"); w.className = "stale"; LI.txt(w, `{{triangle-alert}} ${flow.git.uncommitted ? flow.git.uncommitted + " step(s) uncommitted" : ""}${flow.git.uncommitted && flow.git.unpushed ? ", " : ""}${flow.git.unpushed ? flow.git.unpushed + " not on " + flow.git.upstream : ""}`); w.title = "Branch " + flow.git.branch + ": these files differ from what is committed or pushed"; chips.appendChild(w); }
+    if (flow.steps.some((s) => s.conf === "guess")) note("~ = guess (matched by name)", "A step marked ~ is reached through a name match or a base url, not an exact call");
+    const lab = document.createElement("span"); lab.textContent = "copy as:"; chips.appendChild(lab);
+    [["ascii", "ASCII"], ["sequence", "Mermaid sequence"], ["flowchart", "Mermaid flowchart"], ["markdown", "Markdown"]].forEach(([f, name]) => { const b = document.createElement("span"); b.className = "chip"; b.textContent = name; b.onclick = async () => { try { const t = await (await fetch("/api/export?id=" + encodeURIComponent(id) + "&fmt=" + f + (sink ? "&sink=" + encodeURIComponent(sink) : ""))).text(); await navigator.clipboard.writeText(t); toast("Copied " + name); } catch (e) { toast("Could not copy: " + e.message); } }; chips.appendChild(b); });
+    if (id.startsWith("f:")) {
+      const nm = id.slice(2).split("::")[1];
+      [["Structure", "/api/structure?fmt=ascii&name="], ["Class diagram", "/api/structure?fmt=class&name="], ["Where used", "/api/trace?name="]].forEach(([name, url]) => { const b = document.createElement("span"); b.className = "chip"; b.textContent = name; b.onclick = async () => { try { const r = await fetch(url + encodeURIComponent(name === "Where used" ? nm.split(".").pop() : id.slice(2))); const t = await r.text(); if (!r.ok) return toast("Nothing to show"); await navigator.clipboard.writeText(t); toast("Copied " + name); } catch (e) { toast("Could not copy: " + e.message); } }; chips.appendChild(b); });
+    }
+  }
   const stale = flow.steps.filter((s) => s.stale).length;
   if (stale) { const w = document.createElement("span"); w.className = "stale"; LI.txt(w, `{{triangle-alert}} ${stale} step(s) point to code that no longer exists`); chips.appendChild(w); }
   build(flow);

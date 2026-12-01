@@ -53,6 +53,13 @@ function readTsconfig(ts, root) {
   return out;
 }
 
+// words of a name: "createSqlDirectory" / "sql-directory" / "deps.store" -> sql directory; the little words that say nothing are dropped
+const STOP_WORDS = new Set(['create', 'make', 'get', 'use', 'new', 'the', 'with', 'build', 'default', 'index', 'this', 'self', 'ref', 'result', 'res', 'data', 'value', 'item', 'items', 'obj', 'instance', 'impl']);
+const GENERIC = new Set(['get', 'set', 'has', 'add', 'delete', 'remove', 'clear', 'run', 'map', 'filter', 'push', 'pop', 'then', 'catch', 'finally', 'on', 'off', 'emit', 'once', 'close', 'open', 'read', 'write', 'send', 'init', 'reset', 'update', 'list', 'find', 'all', 'one', 'count', 'keys', 'values', 'entries', 'toString', 'start', 'stop', 'next', 'call', 'apply', 'bind', 'log', 'warn', 'error', 'info', 'debug']);
+function tokensOf(name) {
+  return String(name || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2 && !STOP_WORDS.has(w)).map((w) => w.replace(/s$/, ''));
+}
+
 function pkgName(spec) {
   if (spec.startsWith('node:')) return spec;
   const parts = spec.split('/');
@@ -72,7 +79,7 @@ function leadingComment(ts, text, pos) {
 }
 
 /** Parse one file into a FileInfo. */
-function parseFile(ts, root, rel, stat) {
+function parseFile(ts, root, rel, stat, deps) {
   const abs = path.join(root, rel);
   const text = fs.readFileSync(abs, 'utf8');
   const ext = path.extname(rel);
@@ -80,7 +87,7 @@ function parseFile(ts, root, rel, stat) {
   const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, kind);
   const info = {
     rel, size: stat.size, mtimeMs: stat.mtimeMs, lines: sf.getLineAndCharacterOfPosition(sf.end).line + 1,
-    client: false, serverOnly: false, useServer: false, hints: {}, cjs: false, comment: '', imports: [], exports: {}, decls: {}, fnUses: {}, apiStrings: [], express: [], usesBrowserGlobals: false, usesReact: false,
+    client: false, serverOnly: false, useServer: false, hints: {}, cjs: false, comment: '', imports: [], exports: {}, decls: {}, fnUses: {}, apiStrings: [], express: [], usesBrowserGlobals: false, usesReact: false, fnMeta: {}, matcher: null, fetchPatches: [],
   };
   info.comment = leadingComment(ts, text, 0);
 
@@ -121,9 +128,10 @@ function parseFile(ts, root, rel, stat) {
   const HINT_CALLS = new Set(['from', 'rpc', 'collection', 'table', 'container', 'bucket']);
   let hintTarget = null;
   // usage collector: which imported/local names does this subtree reference?
-  const collect = (node, into) => {
+  const collect = (node, into, skip) => {
     const visit = (n) => {
       if (ts.isImportDeclaration(n)) return;
+      if (skip && skip.has(n)) return;
       if (hintTarget && ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && HINT_CALLS.has(n.expression.name.text) && n.arguments.length && ts.isStringLiteralLike(n.arguments[0])) {
         (info.hints[hintTarget] = info.hints[hintTarget] || []).push(n.expression.name.text + ':' + n.arguments[0].text);
       }
@@ -140,8 +148,9 @@ function parseFile(ts, root, rel, stat) {
   };
 
   // API-string collector (fetch edges): strings that look like /api/...
-  const apiScan = (node, fn) => {
+  const apiScan = (node, fn, skip) => {
     const visit = (n) => {
+      if (skip && skip.has(n)) return;
       let s = null, head = null;
       if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) s = n.text;
       else if (ts.isTemplateExpression(n)) { head = n.head.text; s = n.head.text + n.templateSpans.map((sp) => 'x' + sp.literal.text).join(''); }
@@ -233,16 +242,121 @@ function parseFile(ts, root, rel, stat) {
     if (ks.size > 1) ks.delete('value');
     return { params, retType, retExpr, kinds: [...ks].slice(0, 3), throws, catches, errRet };
   };
+  const unwrap = (e) => { while (e && (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) || (ts.isSatisfiesExpression && ts.isSatisfiesExpression(e)))) e = e.expression; return e; };
+  const isFnExpr = (e) => !!e && (ts.isArrowFunction(e) || ts.isFunctionExpression(e));
+
+  // a factory: a function that returns an object literal whose members are functions (createX(deps) { ...; return { a() {}, b: () => {} } }).
+  // Its returned methods and its inner helpers become nodes of their own: "createX.a", "createX.helper".
+  const factoryOf = (node) => {
+    if (ts.isClassDeclaration(node)) return null;
+    const f = fnOf(node);
+    if (!f || !f.body) return null;
+    let obj = null; const helpers = [];
+    if (!ts.isBlock(f.body)) { const u = unwrap(f.body); if (ts.isObjectLiteralExpression(u)) obj = u; }
+    else for (const st of f.body.statements) {
+      if (ts.isReturnStatement(st) && st.expression) { const u = unwrap(st.expression); if (ts.isObjectLiteralExpression(u)) obj = u; }
+      else if (ts.isFunctionDeclaration(st) && st.name) helpers.push({ name: st.name.text, node: st });
+      else if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name) && d.initializer && isFnExpr(unwrap(d.initializer))) helpers.push({ name: d.name.text, node: d });
+    }
+    if (!obj) return null;
+    const members = [], aliases = [];
+    for (const pr of obj.properties) {
+      if (ts.isMethodDeclaration(pr) && ts.isIdentifier(pr.name)) members.push({ name: pr.name.text, node: pr });
+      else if (ts.isPropertyAssignment(pr) && ts.isIdentifier(pr.name)) {
+        const i = unwrap(pr.initializer);
+        if (isFnExpr(i)) members.push({ name: pr.name.text, node: pr });
+        else if (ts.isIdentifier(i) && helpers.some((h) => h.name === i.text)) aliases.push([pr.name.text, i.text]);
+      } else if (ts.isShorthandPropertyAssignment(pr) && helpers.some((h) => h.name === pr.name.text)) aliases.push([pr.name.text, pr.name.text]);
+    }
+    if (!members.length && !aliases.length) return null;
+    return { members, helpers, aliases };
+  };
+
+  // facts about one declaration: method calls (x.m()), literal call arguments (f('a')), property names, env reads, data operations
+  const sqlWord = (t) => { const w = String(t).trim().match(/^\(?\s*(\w+)/); const k = w ? w[1].toLowerCase() : ''; return /^(select|with)$/.test(k) ? ['select', 'R'] : /^(insert|update|delete|merge|create|alter|drop|truncate|upsert)$/.test(k) ? [k, 'W'] : /^exec(ute)?$/.test(k) ? ['exec', '?'] : ['query', '?']; };
+  const COSMOS_OPS = { upsert: 'W', create: 'W', replace: 'W', delete: 'W', read: 'R', query: 'R', readAll: 'R', fetchAll: 'R' };
+  const SUPA_OPS = { insert: 'W', update: 'W', upsert: 'W', delete: 'W', select: 'R' };
+  let dbPkgs = null;
+  const scanBody = (node, skip) => {
+    if (!dbPkgs) dbPkgs = info.imports.filter((i) => !i.spec.startsWith('.')).map((i) => pkgName(i.spec)).filter((p) => DB_PKG.test(p));
+    const calls = new Map(), args = [], props = new Set(), env = new Set(), ops = [], switches = [];
+    const recvName = (e) => { while (e && (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAwaitExpression(e) || ts.isElementAccessExpression(e))) e = e.expression; if (!e) return ''; if (ts.isCallExpression(e)) return recvName(e.expression); if (ts.isPropertyAccessExpression(e)) return e.name.text; if (ts.isIdentifier(e)) return e.text; return e.kind === ts.SyntaxKind.ThisKeyword ? 'this' : ''; };
+    const calleesIn = (e) => { const r = []; (function w(x) { if (ts.isCallExpression(x) && ts.isIdentifier(x.expression)) r.push(x.expression.text); ts.forEachChild(x, w); })(e); return r; };
+    const rootOf = (e) => { while (e && (ts.isPropertyAccessExpression(e) || ts.isCallExpression(e) || ts.isElementAccessExpression(e) || ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAwaitExpression(e))) e = e.expression; return e && ts.isIdentifier(e) ? e.text : (e && e.kind === ts.SyntaxKind.ThisKeyword ? 'this' : null); };
+    const lit = (a) => a && ts.isStringLiteralLike(a) ? a.text : null;
+    const visit = (n) => {
+      if (skip && skip.has(n)) return;
+      if (ts.isPropertyAccessExpression(n)) {
+        props.add(n.name.text);
+        if (n.expression.getText(sf) === 'process.env') env.add(n.name.text);
+      } else if (ts.isElementAccessExpression(n) && n.expression.getText(sf) === 'process.env' && ts.isStringLiteralLike(n.argumentExpression)) env.add(n.argumentExpression.text);
+      else if (ts.isConditionalExpression(n) && /process\.env\.\w+/.test(n.condition.getText(sf))) switches.push({ cond: one(n.condition.getText(sf), 80), env: n.condition.getText(sf).match(/process\.env\.(\w+)/)[1], whenTrue: calleesIn(n.whenTrue), whenFalse: calleesIn(n.whenFalse), line: line(n) });
+      else if (ts.isBindingElement(n) && ts.isIdentifier(n.name)) props.add(((n.propertyName && n.propertyName.text) || n.name.text));
+      else if (ts.isCallExpression(n)) {
+        const c = n.expression, a0 = n.arguments[0];
+        if (ts.isIdentifier(c) && lit(a0) !== null) args.push({ callee: c.text, arg: lit(a0), line: line(n) });
+        if (ts.isPropertyAccessExpression(c)) {
+          const m = c.name.text, root = rootOf(c.expression), imp = root && importLocals.get(root);
+          const pkgImport = imp && !info.imports[imp.idx].spec.startsWith('.');
+          if (!pkgImport) calls.set(m + '|' + recvName(c.expression), { m, recv: recvName(c.expression) });
+          const recv = c.expression.getText(sf);
+          const argTxt = a0 ? (lit(a0) !== null ? lit(a0) : one(a0.getText(sf), 60)) : null, dyn = a0 && lit(a0) === null;
+          const mk = (pkg, op, rw) => ops.push({ pkg, op, rw, arg: dyn ? null : argTxt, dyn: dyn ? argTxt : null, line: line(n) });
+          if ((dbPkgs.includes('@azure/cosmos') || (deps && deps.has('@azure/cosmos'))) && COSMOS_OPS[m] && /(\.|^)items$|\.item\([^()]*(\([^()]*\))?[^()]*\)$/.test(recv)) ops.push({ pkg: '@azure/cosmos', op: m, rw: COSMOS_OPS[m], arg: null, dyn: null, line: line(n) });
+          else {
+            const sqlPkg = dbPkgs.find((p) => /^(mssql|pg|pg-promise|mysql2?|better-sqlite3|sqlite3|@vercel\/postgres|@neondatabase\/serverless)$/.test(p));
+            if (sqlPkg && /^(execute|exec|query|run)$/.test(m) && !/\bitems\b|\bitem\(/.test(recv)) {
+              const [word, rw] = m === 'execute' || m === 'exec' ? ['exec', '?'] : (lit(a0) !== null ? sqlWord(lit(a0)) : ['query', '?']);
+              mk(sqlPkg, word, rw);
+            }
+            const supa = dbPkgs.find((p) => /^@supabase\//.test(p));
+            if (supa && SUPA_OPS[m] && /\.from\(/.test(recv)) { const t = recv.match(/\.from\(\s*['"`]([^'"`]+)/); ops.push({ pkg: supa, op: m, rw: SUPA_OPS[m], arg: t ? t[1] : null, dyn: null, line: line(n) }); }
+          }
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(node);
+    return { calls: [...calls.values()], args, props: [...props], env: [...env], ops, switches };
+  };
+
   const addDecl = (name, node, exported) => {
+    const fac = factoryOf(node);
+    const skip = fac ? new Set([...fac.members, ...fac.helpers].map((x) => x.node)) : null;
     const uses = new Set();
     hintTarget = name;
-    collect(node, uses);
+    collect(node, uses, skip);
     hintTarget = null;
     uses.delete(name);
     info.fnUses[name] = (info.fnUses[name] || new Set());
     for (const u of uses) info.fnUses[name].add(u);
     info.decls[name] = { line: line(node), doc: leadingComment(ts, text, node.getFullStart()), exported: !!exported, fn: isFnNode(node), ret: returnsValue(node), carry: carryInfo(node) };
-    apiScan(node, name);
+    info.fnMeta[name] = scanBody(node, skip);
+    apiScan(node, name, skip);
+    if (!fac) return;
+    // members and helpers of the factory
+    const helperNames = new Set(fac.helpers.map((h) => h.name));
+    const exposed = new Set(fac.aliases.filter(([a, h]) => a === h).map(([a]) => a));
+    const sub = (kind, m) => {
+      const id = name + '.' + m.name, u2 = new Set();
+      hintTarget = id; collect(m.node, u2); hintTarget = null;
+      u2.delete(m.name);
+      const set = new Set();
+      for (const u of u2) set.add(helperNames.has(u) && u !== m.name ? name + '.' + u : u);
+      info.fnUses[id] = set;
+      info.decls[id] = { line: line(m.node), doc: leadingComment(ts, text, m.node.getFullStart()), exported: kind === 'member' || exposed.has(m.name), fn: true, ret: returnsValue(m.node), carry: carryInfo(m.node), member: kind, parent: name };
+      info.fnMeta[id] = scanBody(m.node, null);
+      apiScan(m.node, id);
+    };
+    for (const h of fac.helpers) sub('helper', h);
+    for (const m of fac.members) sub('member', m);
+    for (const [a, h] of fac.aliases) {
+      if (a === h) continue;
+      const id = name + '.' + a, target = name + '.' + h;
+      info.fnUses[id] = new Set([target]);
+      info.decls[id] = Object.assign({}, info.decls[target], { exported: true, member: 'member', parent: name });
+      info.fnMeta[id] = { calls: [], args: [], props: [], env: [], ops: [] };
+    }
   };
 
   // CommonJS: const x = require('y') / const { a, b: c } = require('y') / require('y') as a statement
@@ -329,6 +443,27 @@ function parseFile(ts, root, rel, stat) {
   }
   info.fnUses['<module>'] = moduleUses;
 
+  // middleware matcher: export const config = { matcher: ['/api/:path*'] }
+  for (const st of sf.statements) {
+    if (!ts.isVariableStatement(st)) continue;
+    for (const d of st.declarationList.declarations) {
+      if (!ts.isIdentifier(d.name) || d.name.text !== 'config' || !d.initializer || !ts.isObjectLiteralExpression(d.initializer)) continue;
+      for (const pr of d.initializer.properties) {
+        if (!ts.isPropertyAssignment(pr) || !ts.isIdentifier(pr.name) || pr.name.text !== 'matcher') continue;
+        const v = unwrap(pr.initializer), list = ts.isArrayLiteralExpression(v) ? v.elements : [v];
+        info.matcher = list.filter((e) => ts.isStringLiteralLike(e)).map((e) => e.text);
+      }
+    }
+  }
+  // patches of the global fetch: window.fetch = ... (a layer every client call goes through)
+  (function findPatch(n, encl) {
+    let e = encl;
+    if (ts.isFunctionDeclaration(n) && n.name) e = n.name.text;
+    else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && isFnExpr(unwrap(n.initializer))) e = n.name.text;
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && /\b(window|globalThis|self)\b[^=]*\.fetch$/.test(n.left.getText(sf))) info.fetchPatches.push({ fn: e || '<module>', line: line(n) });
+    ts.forEachChild(n, (c) => findPatch(c, e));
+  })(sf, null);
+
   // Express-style routes: app.get('/x', ...), router.post('/y', ...)
   const routerLike = /^(app|router|server|api|route|routes)$|Router$/;
   const visitExpress = (n, encl) => {
@@ -386,6 +521,7 @@ class Scanner {
   readPackage() {
     try { this.pkg = JSON.parse(fs.readFileSync(path.join(this.root, 'package.json'), 'utf8')); } catch (_) { this.pkg = {}; }
     this.tsconfig = readTsconfig(this.ts, this.root);
+    this.depSet = new Set(Object.keys(Object.assign({}, this.pkg.dependencies, this.pkg.devDependencies)));
   }
 
   /** Full or incremental scan. `changed` = array of relative paths that changed (optional). */
@@ -401,7 +537,7 @@ class Scanner {
       if (st.size > MAX_SIZE) continue;
       const old = this.files.get(rel);
       if (old && old.mtimeMs === st.mtimeMs && old.size === st.size && !(changed && changed.includes(rel))) continue;
-      try { this.files.set(rel, parseFile(this.ts, this.root, rel, st)); parsed++; } catch (e) { this.files.set(rel, { rel, error: String(e.message || e), imports: [], exports: {}, decls: {}, fnUses: {}, apiStrings: [], express: [], size: st.size, mtimeMs: st.mtimeMs, lines: 0, comment: '' }); }
+      try { this.files.set(rel, parseFile(this.ts, this.root, rel, st, this.depSet)); parsed++; } catch (e) { this.files.set(rel, { rel, error: String(e.message || e), imports: [], exports: {}, decls: {}, fnUses: {}, apiStrings: [], express: [], size: st.size, mtimeMs: st.mtimeMs, lines: 0, comment: '' }); }
     }
     this.model = this.build();
     this.model.stats.parsed = parsed;
@@ -485,9 +621,16 @@ class Scanner {
     const out = new Map(); // id -> [{to, type, label}]
     const nodes = new Map(); // id -> {file, fn}
     const addNode = (file, fn) => { const id = file + '::' + fn; if (!nodes.has(id)) nodes.set(id, { id, file, fn }); return id; };
-    const addEdge = (from, to, type, label) => { if (from === to) return; if (!out.has(from)) out.set(from, []); const l = out.get(from); if (!l.some((e) => e.to === to && e.type === type)) l.push({ to, type, label }); };
+    // conf: 'exact' = an import/local name that is used, or a literal url; 'guess' = matched by name or by a base url
+    const addEdge = (from, to, type, label, conf, evidence) => { if (from === to) return; if (!out.has(from)) out.set(from, []); const l = out.get(from); const ex = l.find((e) => e.to === to && e.type === type); if (!ex) l.push({ to, type, label, conf: conf || 'exact', evidence: evidence === undefined ? true : evidence }); else if (conf === 'exact') ex.conf = 'exact'; };
     const pkgs = new Map(); // pkg name -> {lane}
 
+    // methods returned by factories (createX().m): one name can have several implementations
+    const methodIndex = new Map();
+    for (const fi of this.files.values()) {
+      if (fi.error || isTest(fi.rel)) continue;
+      for (const [id, d] of Object.entries(fi.decls)) if (d.member === 'member') { const m = id.slice(id.indexOf('.') + 1); if (!methodIndex.has(m)) methodIndex.set(m, []); methodIndex.get(m).push(fi.rel + '::' + id); }
+    }
     for (const fi of this.files.values()) {
       if (fi.error || isTest(fi.rel)) continue;
       const locals = fi.importLocals;
@@ -521,19 +664,44 @@ class Scanner {
           let hit = 0;
           for (const r of routes) {
             if (r.kind !== 'api') continue;
-            if (r.pattern.test(a.path) || r.pattern.test(a.path.replace(/\/$/, ''))) { addEdge(from, addNode(r.file, r.fn), 'fetch', r.method + ' ' + r.url); hit++; }
+            if (r.pattern.test(a.path) || r.pattern.test(a.path.replace(/\/$/, ''))) { addEdge(from, addNode(r.file, r.fn), 'fetch', r.method + ' ' + r.url, a.head === null ? 'exact' : 'guess'); hit++; }
           }
           // a base path such as "/api/delegation" (the rest is added at run time): connect to the routes below it
           const baseSrc = a.head !== null && a.head !== undefined ? a.head : a.path;
           if (!hit && baseSrc.split('/').filter(Boolean).length >= 2) {
             const base = baseSrc.replace(/\/$/, '');
-            for (const r of routes) if (r.kind === 'api' && r.url.startsWith(base + '/')) addEdge(from, addNode(r.file, r.fn), 'fetch', r.method + ' ' + r.url);
+            for (const r of routes) if (r.kind === 'api' && r.url.startsWith(base + '/')) addEdge(from, addNode(r.file, r.fn), 'fetch', r.method + ' ' + r.url, 'guess');
+          }
+        }
+        const meta = (fi.fnMeta && fi.fnMeta[fn]) || null;
+        if (!meta) continue;
+        // x.m() where m is a method returned by a factory: matched by name (a guess), all implementations are alternatives
+        for (const c of meta.calls) {
+          const cands = (methodIndex.get(c.m) || []).filter((t) => t !== from);
+          if (!cands.length) continue;
+          const rt = tokensOf(c.recv);
+          const evid = cands.filter((t) => { const ft = tokensOf(t.split('::')[1].split('.')[0] + ' ' + path.posix.basename(t.split('::')[0]).replace(/\.[a-z]+$/, '')); return rt.some((x) => ft.includes(x)); });
+          if (evid.length) for (const t of evid) addEdge(from, t, 'method', c.m, 'guess', true);
+          else if (cands.length <= 2 && !GENERIC.has(c.m)) for (const t of cands) addEdge(from, t, 'method', c.m, 'guess', false);
+        }
+        // wrapper('literal'): the wrapper builds `/api/base/${arg}`, the literal says which route this caller reaches
+        for (const c of meta.args) {
+          const imp = locals && locals.get(c.callee);
+          let tf = null, tn = null;
+          if (fi.decls[c.callee]) { tf = fi.rel; tn = c.callee; }
+          else if (imp && !fi.imports[imp.idx].typeOnly) { const r0 = this.resolve(fi.rel, fi.imports[imp.idx].spec); if (r0) { const x = this.resolveExport(r0, imp.kind === 'default' ? 'default' : imp.imported); if (x) { tf = x.file; tn = x.fn; } } }
+          const tfi = tf && this.files.get(tf);
+          if (!tfi) continue;
+          for (const a of tfi.apiStrings) {
+            if (a.fn !== tn || a.head === null || a.head === undefined) continue;
+            const url = a.head.replace(/\/$/, '') + '/' + c.arg;
+            for (const r of routes) if (r.kind === 'api' && r.pattern.test(url)) addEdge(from, addNode(r.file, r.fn), 'fetch', r.method + ' ' + r.url, 'exact');
           }
         }
       }
     }
     const rev = new Map();
-    for (const [from, list] of out) for (const e of list) { if (!rev.has(e.to)) rev.set(e.to, []); rev.get(e.to).push({ from, type: e.type, label: e.label }); }
+    for (const [from, list] of out) for (const e of list) { if (!rev.has(e.to)) rev.set(e.to, []); rev.get(e.to).push({ from, type: e.type, label: e.label, conf: e.conf, evidence: e.evidence }); }
 
     const framework = {};
     const deps = Object.assign({}, this.pkg.dependencies, this.pkg.devDependencies);
