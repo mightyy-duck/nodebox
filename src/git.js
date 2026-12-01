@@ -51,4 +51,47 @@ function gitRenames(root) {
   return map;
 }
 
-module.exports = { gitInfo, gitRenames };
+/** The branch to compare with: the given ref, else the upstream, else origin/main, main, master. */
+function resolveBase(root, want) {
+  const ok = (r) => { try { git(root, ['rev-parse', '--verify', '--quiet', r + '^{commit}']); return true; } catch (_) { return false; } };
+  if (want) return ok(want) ? want : null;
+  let up = null; try { up = git(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']).trim(); } catch (_) { /* none */ }
+  const cur = (() => { try { return git(root, ['rev-parse', '--abbrev-ref', 'HEAD']).trim(); } catch (_) { return ''; } })();
+  const list = [up && up.replace(/^origin\//, '') !== cur ? up : null, 'origin/main', 'origin/master', 'main', 'master'].filter(Boolean);
+  for (const r of list) if (ok(r) && r !== cur) return r;
+  return null;
+}
+
+/** What changed compared with `base` (committed on this branch + working tree), per file with the new line ranges. Paths relative to root. */
+function gitChanges(root, base) {
+  const files = new Map();
+  const get = (f) => { if (!files.has(f)) files.set(f, { file: f, status: 'M', add: 0, del: 0, ranges: [], from: null }); return files.get(f); };
+  const run = (args) => { try { return git(root, args); } catch (_) { return ''; } };
+  const spans = base ? [[base + '...HEAD'], ['HEAD']] : [['HEAD']];
+  for (const sp of spans) {
+    for (const l of run(['diff', '--relative', '-M', '--name-status', ...sp]).split('\n')) {
+      const m = l.match(/^([AMDR])\d*\t(.+?)(?:\t(.+))?$/); if (!m) continue;
+      const f = get(m[3] || m[2]); if (m[1] === 'R') f.from = m[2]; if (m[1] === 'A' || m[1] === 'D' || m[1] === 'R') f.status = m[1];
+    }
+    for (const l of run(['diff', '--relative', '-M', '--numstat', ...sp]).split('\n')) {
+      const m = l.match(/^(\d+|-)\t(\d+|-)\t(.+)$/); if (!m) continue;
+      const name = m[3].includes('=>') ? m[3].replace(/^.*=> /, '').replace(/[{}]/g, '') : m[3];
+      const f = files.get(name) || get(name); f.add += +m[1] || 0; f.del += +m[2] || 0;
+    }
+    let cur = null;
+    for (const l of run(['diff', '--relative', '-M', '-U0', ...sp]).split('\n')) {
+      const h = l.match(/^\+\+\+ b\/(.+)$/); if (h) { cur = files.get(h[1]) || get(h[1]); continue; }
+      const r = l.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
+      if (r && cur) { const a = +r[1], n = r[2] === undefined ? 1 : +r[2]; cur.ranges.push([a, a + Math.max(n, 1) - 1]); }
+    }
+  }
+  for (const l of run(['status', '--porcelain', '--untracked-files=all', '--', '.']).split('\n')) {
+    if (l.startsWith('??')) { const f = get(l.slice(3).replace(/^"|"$/g, '')); f.status = 'A'; f.untracked = true; }
+  }
+  const top = (() => { try { return git(root, ['rev-parse', '--show-toplevel']).trim(); } catch (_) { return null; } })();
+  const prefix = top ? path.relative(top, root).split(path.sep).join('/') : '';
+  if (prefix) for (const f of [...files.values()]) if (f.file.startsWith(prefix + '/')) { files.delete(f.file); f.file = f.file.slice(prefix.length + 1); files.set(f.file, f); }
+  return [...files.values()];
+}
+
+module.exports = { gitInfo, gitRenames, resolveBase, gitChanges };

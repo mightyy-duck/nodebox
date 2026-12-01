@@ -2,6 +2,22 @@
 
 Each release's section is published as its patch notes (Box Launcher shows them before you update). Write one section per version, newest first, titled `## <version>`.
 
+## 0.3.0
+
+**Architecture on one page** (sidebar: "Architecture & diagnosis")
+- The whole system as about 8-18 components (folders) in trust-boundary bands: browser, server, data stores, cloud. Lines are imports and API calls, thicker means more. The main request path is drawn in orange and numbered. Each box shows its issue count.
+
+**Architecture Diagnosis**
+- Finds import rings (cycles) between files and between folders, tightly coupled folders, complexity hotspots (decision points and length) and layer breaks (browser code importing server code or a database package, low-level code importing UI).
+- Star map: folders around a ring, every file link drawn across it, rings in red. Click a finding to see it. Each finding has a "Copy fix task" you can paste to your coding agent.
+- Command line: `nodebox diagnose` (exit code 1 when something serious is found), `nodebox arch` (ASCII, Mermaid, JSON).
+
+**What changed (PR / branch walkthrough)**
+- Marks on the diagram the components a branch changed, the functions touched, and the routes and pages that run through that code. `nodebox pr [--base ref]` prints it as markdown with a Mermaid diagram for a pull request description.
+
+**Story and video**
+- Story plays the architecture as captioned steps: what changed, the main request step by step, the top findings. Export video saves a 1080p WebM.
+
 ## 0.2.0
 
 **Flows tell you how sure they are**

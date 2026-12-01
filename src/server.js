@@ -25,7 +25,7 @@ function defaultPick() {
 }
 
 function createServer(opts = {}) {
-  let root = null, sc = null, flows = null, watchers = [], timer = null, pending = new Set(), scanning = false, version = 0, lastError = null;
+  let archCache = null, root = null, sc = null, flows = null, watchers = [], timer = null, pending = new Set(), scanning = false, version = 0, lastError = null;
   const clients = new Set();
   const host = opts.host || '127.0.0.1';
 
@@ -114,6 +114,17 @@ function createServer(opts = {}) {
     if (u.pathname === '/api/flow') {
       if (!flows || !sc.model) return json(res, 503, { error: 'scanning' });
       return cached(req, res, req.url, () => flows.get(u.searchParams.get('id') || '', { sink: u.searchParams.get('sink') || undefined }));
+    }
+    if (u.pathname === '/api/arch' || u.pathname === '/api/pr' || u.pathname === '/api/story') {
+      if (!flows || !sc.model) return json(res, 503, { error: 'scanning' });
+      const A = require('./arch');
+      const arch = () => { const ver = sc.model.scannedAt; if (!archCache || archCache.ver !== ver) archCache = { ver, data: A.buildArch(sc, flows) }; return archCache.data; };
+      try {
+        if (u.pathname === '/api/arch') return json(res, 200, arch());
+        const pr = A.buildPr(sc, flows, arch(), { base: u.searchParams.get('base') || undefined });
+        if (u.pathname === '/api/pr') return json(res, 200, pr);
+        return json(res, 200, { frames: A.storyOf(arch(), u.searchParams.get('pr') === '1' ? pr : null) });
+      } catch (e) { return json(res, 500, { error: String(e.message || e) }); }
     }
     if (u.pathname === '/api/export' || u.pathname === '/api/structure' || u.pathname === '/api/trace') {
       if (!flows || !sc.model) return json(res, 503, { error: 'scanning' });

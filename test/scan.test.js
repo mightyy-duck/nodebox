@@ -176,3 +176,64 @@ test('stale curated step: a.b() is checked as a method, a git rename is suggeste
   assert.strictEqual(fflows.refsOf({ files: [['lib/things/service.ts', 'service.gone()']] })[0].ok, false);
   assert.strictEqual(fflows.refsOf({ files: [['lib/things/missing.ts', 'x()']] })[0].ok, false);
 });
+
+// ---------- architecture, diagnosis, PR walkthrough ----------
+const fsx = require('fs'), osx = require('os'), cp = require('child_process');
+function tmpProject() {
+  const d = fsx.mkdtempSync(path.join(osx.tmpdir(), 'nodebox-arch-'));
+  const w = (f, t) => { fsx.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fsx.writeFileSync(path.join(d, f), t); };
+  w('package.json', JSON.stringify({ name: 'arch-demo', dependencies: { next: '15.0.0', pg: '8.0.0' } }));
+  w('lib/a.ts', "import { b } from './b';\nexport function a() { return b(); }\n");
+  w('lib/b.ts', "import { a } from './a';\nexport function b() { return a(); }\n");
+  w('lib/db.ts', "import { Pool } from 'pg';\nconst pool = new Pool();\nexport function rows() { return pool.query('select 1'); }\n");
+  w('components/Widget.tsx', "'use client';\nimport { Pool } from 'pg';\nimport { rows } from '../lib/db';\nexport function Widget() { const p = new Pool(); return <div>{String(!!p)}{String(!!rows)}</div>; }\n");
+  w('lib/big.ts', 'export function big(x: number) {\n' + Array.from({ length: 20 }, (_, i) => `  if (x === ${i}) return ${i};`).join('\n') + '\n  return -1;\n}\n');
+  w('app/api/rows/route.ts', "import { rows } from '@/lib/db';\nexport async function GET() { return Response.json(await rows()); }\n");
+  w('tsconfig.json', JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['./*'] } } }));
+  const g = (...a) => cp.execFileSync('git', ['-C', d, ...a], { stdio: 'ignore' });
+  g('init', '-q', '-b', 'main'); g('config', 'user.email', 't@t'); g('config', 'user.name', 't'); g('add', '.'); g('commit', '-q', '-m', 'init');
+  g('checkout', '-q', '-b', 'feature');
+  w('lib/db.ts', "import { Pool } from 'pg';\nconst pool = new Pool();\nexport function rows() { return pool.query('select 2'); }\n");
+  g('add', '.'); g('commit', '-q', '-m', 'change query');
+  return d;
+}
+
+test('diagnosis finds the ring of imports, the browser code using a database package, and the hotspot', () => {
+  const A = require('../src/arch');
+  const d = tmpProject(); const s = new Scanner(d); s.scan();
+  const arch = A.buildArch(s, new Flows(s));
+  const by = (k) => arch.findings.filter((f) => f.kind === k);
+  const cyc = by('cycle').find((f) => f.files.some((x) => x.file === 'lib/a.ts'));
+  assert.ok(cyc && cyc.files.some((x) => x.file === 'lib/b.ts'), 'a <-> b ring');
+  assert.ok(by('layer').some((f) => f.title === 'Browser code uses a data store package' && f.files[0].file === 'components/Widget.tsx'));
+  assert.ok(by('hotspot').some((f) => f.title === 'big() is hard to follow' && f.files[0].file === 'lib/big.ts'), '21 decision points is over the bar of 15');
+  assert.ok(arch.findings.every((f) => f.fix && f.severity), 'every finding has a severity and a fix task for an agent');
+  assert.ok(arch.components.length >= 3 && arch.components.every((c) => c.id));
+  assert.ok(arch.externals.some((x) => x.label === 'pg' && x.lane === 'db'));
+  assert.ok(arch.main && arch.main.route === 'GET /api/rows', 'main path is the route that reaches the data');
+  assert.match(A.archMermaid(arch), /^flowchart LR/);
+  assert.match(A.diagnoseText(arch), /cycle/);
+});
+
+test('PR walkthrough: changed files, functions and the routes that run through them', () => {
+  const A = require('../src/arch');
+  const d = tmpProject(); const s = new Scanner(d); s.scan(); const fl = new Flows(s);
+  const arch = A.buildArch(s, fl);
+  const pr = A.buildPr(s, fl, arch, { base: 'main' });
+  assert.strictEqual(pr.base, 'main');
+  assert.deepStrictEqual(pr.files.map((f) => f.file), ['lib/db.ts']);
+  assert.deepStrictEqual(pr.files[0].functions.map((f) => f.name), ['rows']);
+  assert.ok(pr.routes.some((r) => r.route === 'GET /api/rows'), 'the route runs through the changed function');
+  assert.ok(Object.keys(pr.components).length === 1);
+  assert.match(A.prMarkdown(pr, arch), /GET \/api\/rows/);
+  assert.match(A.prMermaid(pr, arch), /classDef chg/);
+  const frames = A.storyOf(arch, pr);
+  assert.ok(frames.some((f) => f.title === 'What changed') && frames[0].title === 'arch-demo');
+});
+
+test('component grouping stays readable on a big folder tree', () => {
+  const A = require('../src/arch');
+  const files = []; for (const top of ['app', 'components', 'lib', 'utils']) for (let i = 0; i < 60; i++) files.push(`${top}/sub${i % 12}/f${i}.ts`);
+  const g = A.groupFiles(files);
+  assert.ok(g.size >= 4 && g.size <= 18, 'groups: ' + g.size);
+});

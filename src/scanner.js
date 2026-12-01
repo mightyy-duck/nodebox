@@ -320,6 +320,17 @@ function parseFile(ts, root, rel, stat, deps) {
     return { calls: [...calls.values()], args, props: [...props], env: [...env], ops, switches };
   };
 
+  // size and branching of a declaration: last line and cyclomatic complexity (decisions + 1)
+  const metrics = (node) => {
+    let cc = 1;
+    const w = (n) => {
+      if (ts.isIfStatement(n) || ts.isForStatement(n) || ts.isForInStatement(n) || ts.isForOfStatement(n) || ts.isWhileStatement(n) || ts.isDoStatement(n) || ts.isCatchClause(n) || ts.isConditionalExpression(n) || (ts.isCaseClause(n))) cc++;
+      else if (ts.isBinaryExpression(n) && (n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || n.operatorToken.kind === ts.SyntaxKind.BarBarToken || n.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)) cc++;
+      ts.forEachChild(n, w);
+    };
+    w(node);
+    return { end: sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1, cc };
+  };
   const addDecl = (name, node, exported) => {
     const fac = factoryOf(node);
     const skip = fac ? new Set([...fac.members, ...fac.helpers].map((x) => x.node)) : null;
@@ -330,7 +341,7 @@ function parseFile(ts, root, rel, stat, deps) {
     uses.delete(name);
     info.fnUses[name] = (info.fnUses[name] || new Set());
     for (const u of uses) info.fnUses[name].add(u);
-    info.decls[name] = { line: line(node), doc: leadingComment(ts, text, node.getFullStart()), exported: !!exported, fn: isFnNode(node), ret: returnsValue(node), carry: carryInfo(node) };
+    info.decls[name] = Object.assign({ line: line(node), doc: leadingComment(ts, text, node.getFullStart()), exported: !!exported, fn: isFnNode(node), ret: returnsValue(node), carry: carryInfo(node) }, metrics(node));
     info.fnMeta[name] = scanBody(node, skip);
     apiScan(node, name, skip);
     if (!fac) return;
@@ -344,7 +355,7 @@ function parseFile(ts, root, rel, stat, deps) {
       const set = new Set();
       for (const u of u2) set.add(helperNames.has(u) && u !== m.name ? name + '.' + u : u);
       info.fnUses[id] = set;
-      info.decls[id] = { line: line(m.node), doc: leadingComment(ts, text, m.node.getFullStart()), exported: kind === 'member' || exposed.has(m.name), fn: true, ret: returnsValue(m.node), carry: carryInfo(m.node), member: kind, parent: name };
+      info.decls[id] = { line: line(m.node), doc: leadingComment(ts, text, m.node.getFullStart()), exported: kind === 'member' || exposed.has(m.name), fn: true, ret: returnsValue(m.node), carry: carryInfo(m.node), member: kind, parent: name, ...metrics(m.node) };
       info.fnMeta[id] = scanBody(m.node, null);
       apiScan(m.node, id);
     };

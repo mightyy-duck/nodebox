@@ -8,12 +8,12 @@ const { Scanner } = require('../src/scanner');
 const { Flows } = require('../src/flows');
 
 const args = process.argv.slice(2);
-const cmd = ['serve', 'scan', 'check', 'flow', 'structure', 'trace', 'keys', 'git', 'draft', 'help'].includes(args[0]) ? args.shift() : 'serve';
+const cmd = ['serve', 'scan', 'check', 'flow', 'structure', 'trace', 'keys', 'git', 'draft', 'arch', 'diagnose', 'pr', 'help'].includes(args[0]) ? args.shift() : 'serve';
 const opt = (n) => { const i = args.indexOf('--' + n); if (i < 0) return null; const v = args[i + 1]; args.splice(i, 2); return v; };
 const flag = (n) => { const i = args.indexOf('--' + n); if (i < 0) return false; args.splice(i, 1); return true; };
-const flowsFile = opt('flows'), port = +(opt('port') || 0), format = opt('format'), asJson = flag('json'), open = flag('open'), fix = flag('fix'), yes = flag('yes');
+const baseRef = opt('base'), flowsFile = opt('flows'), port = +(opt('port') || 0), format = opt('format'), asJson = flag('json'), open = flag('open'), fix = flag('fix'), yes = flag('yes');
 const target = args.find((a) => !a.startsWith('--')) ;
-const needsText = ['flow', 'structure', 'trace', 'keys', 'draft'].includes(cmd);
+const needsText = ['flow', 'structure', 'trace', 'keys', 'draft', 'pr_never'].includes(cmd);
 const dir = path.resolve(needsText ? (args[1] ? args[0] : '.') : (target || '.'));
 
 function usage() {
@@ -29,6 +29,10 @@ function usage() {
   nodebox trace [dir] <name>                                where a claim, env variable, header or key is set and read
   nodebox keys  [dir] <TypeName>                            keys of a config type and where each one is read
   nodebox git   [dir]                                       branch, uncommitted files and which flows they touch (read-only git)
+  nodebox arch  [dir] [--format ascii|mermaid|json]         the architecture on one page: components, trust boundaries, main path
+  nodebox diagnose [dir] [--format json]                    dependency cycles, tight coupling, complexity hotspots, layer breaks (with a fix task each)
+  nodebox pr    [dir] [--base <ref>] [--format markdown|mermaid|json]
+                                                            what a branch changed: components, functions, routes that run through it
   nodebox draft [dir] <text>                                print a curated flows.json skeleton made from an auto flow
   nodebox check [dir] --fix --yes                           also rewrite the curated file where git knows the new file name
 
@@ -88,6 +92,18 @@ function needNode() { if (!isNodeProject(dir)) { console.error('NodeBox supports
     if (f.settings && f.settings.length) console.log('settings read on the way: ' + f.settings.map((x) => x.name).join(', '));
     if (f.git && (f.git.uncommitted || f.git.unpushed)) console.log(`git: ${f.git.uncommitted} step(s) uncommitted, ${f.git.unpushed} not on ${f.git.upstream}`);
     return;
+  }
+  if (cmd === 'arch' || cmd === 'diagnose' || cmd === 'pr') {
+    const A = require('../src/arch'); const arch = A.buildArch(sc, fl);
+    if (cmd === 'arch') return console.log(format === 'json' ? JSON.stringify(arch, null, 2) : format === 'mermaid' ? A.archMermaid(arch) : A.archAscii(arch));
+    if (cmd === 'diagnose') {
+      if (format === 'json') return console.log(JSON.stringify({ summary: arch.summary, findings: arch.findings }, null, 2));
+      console.log(A.diagnoseText(arch));
+      return process.exit(arch.summary.high ? 1 : 0);
+    }
+    const pr = A.buildPr(sc, fl, arch, { base: baseRef || undefined });
+    if (!pr.base && !pr.files.length) return console.log('No base branch found to compare with (try --base origin/main).');
+    return console.log(format === 'json' ? JSON.stringify(pr, null, 2) : format === 'mermaid' ? A.prMermaid(pr, arch) : A.prMarkdown(pr, arch));
   }
   if (cmd === 'draft') return console.log(JSON.stringify(fl.draft(pickFlow(args[1] || args[0] || '')), null, 2));
   if (cmd === 'structure') {
