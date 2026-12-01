@@ -36,11 +36,11 @@ window.NodeArch = (function () {
     bar.appendChild(h("span", "archsum", `${d.components.length} components · ${s.high ? s.high + " serious" : "no serious"} · ${s.medium + s.low} smaller issues`));
     bar.appendChild(h("span", "archgap"));
     const base = h("input"); base.placeholder = "base branch (auto)"; base.value = (A.pr && A.pr.requested) || ""; base.size = 16; base.title = "Compare with this branch or commit, empty = origin/main";
-    const pr = h("button", A.pr ? "on" : "", A.pr ? "What changed ✓" : "What changed"); pr.title = "Mark what this branch changed (git diff against the base)";
+    const pr = h("button", A.pr ? "on" : "", A.pr ? "Hide what changed" : "What changed"); pr.title = "Mark what this branch changed (git diff against the base)";
     pr.onclick = async () => { if (A.pr) { A.pr = null; draw(); return; } pr.textContent = "reading git…"; const r = await get("/api/pr?base=" + encodeURIComponent(base.value.trim())); if (!r || r.error || (!r.files.length && !r.base)) { toast(r && r.error ? r.error : "No base branch found: type one, for example origin/main"); pr.textContent = "What changed"; return; } r.requested = base.value.trim(); A.pr = r; if (!r.files.length) toast("Nothing changed against " + r.base); draw(); };
     bar.append(base, pr);
-    const st = h("button", A.story ? "on" : "", "Story ▶"); st.onclick = () => (A.story ? stopStory() : startStory()); bar.appendChild(st);
-    const mm = h("button", "", "Copy Mermaid"); mm.onclick = async () => { const t = toMermaid(); await navigator.clipboard.writeText(t); toast("Mermaid copied"); }; bar.appendChild(mm);
+    const st = h("button", A.story ? "on" : "", "Play story"); st.onclick = () => (A.story ? stopStory() : startStory()); bar.appendChild(st);
+    const mm = h("button", "", "Copy as Mermaid"); mm.onclick = async () => { const t = toMermaid(); await navigator.clipboard.writeText(t); toast("Mermaid copied"); }; bar.appendChild(mm);
     box.appendChild(bar);
     const body = h("div", "archbody");
     const stage = h("div", "archstage"); body.appendChild(stage);
@@ -50,7 +50,7 @@ window.NodeArch = (function () {
     if (A.view === "map") drawMap(stage); else drawStar(stage);
     drawSide(side);
     if (A.story) drawStoryBar(stage);
-    A.info.innerHTML = '<div class="k" style="color:var(--dim)">' + (A.view === "map" ? "Boxes are folders. Lines are imports and API calls (thicker = more). The orange line is the main request path. Click a box for its details." : "Each dot is a folder, each thin line a file that imports a file in another folder. Red lines are rings (cycles). Click a finding on the right to see it.") + "</div>";
+    A.info.innerHTML = '<div class="archhint">' + (A.view === "map" ? "Each box is a folder. Lines are imports and API calls; thicker means more. The orange line is the main request path. Click a box to see its files and findings." : "Each arc is a folder, each thin line a file that imports a file in another folder. Red lines are rings of files that import each other. Click a finding on the right to see it.") + "</div>";
   }
 
   /* ---------- architecture map ---------- */
@@ -74,7 +74,7 @@ window.NodeArch = (function () {
     A.svg = svg; A.L = L;
     const defs = el("defs", {}, svg);
     for (const [id, col] of [["a", css("--faint")], ["m", css("--c")], ["s", css("--strong")]]) { const m = el("marker", { id: "arr" + id, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse" }, defs); el("path", { d: "M0,0 L10,5 L0,10 z", fill: col }, m); }
-    L.used.forEach((l, ci) => { const x = L.PAD + ci * (L.CW + L.GX) - 12; el("rect", { x, y: 8, width: L.CW + 24, height: L.H - 16, rx: 16, fill: laneColor(l), "fill-opacity": 0.06, stroke: laneColor(l), "stroke-opacity": 0.35, "stroke-dasharray": "5 5" }, svg); const t = el("text", { x: x + 14, y: 28, "font-size": 11.5, "font-weight": 700, fill: laneColor(l), "letter-spacing": ".1em" }, svg); t.textContent = (d.lanes[l] || l).toUpperCase(); });
+    L.used.forEach((l, ci) => { const x = L.PAD + ci * (L.CW + L.GX) - 12; el("rect", { x, y: 8, width: L.CW + 24, height: L.H - 16, rx: 16, fill: laneColor(l), "fill-opacity": 0.06, stroke: laneColor(l), "stroke-opacity": 0.35, "stroke-dasharray": "5 5" }, svg); const t = el("text", { x: x + 14, y: 29, "font-size": 14, "font-weight": 700, fill: laneColor(l) }, svg); t.textContent = d.lanes[l] || l; });
     const mainSet = new Map(); if (d.main) d.main.path.forEach((id, i) => mainSet.set(id, i + 1));
     const mainEdge = (a, b) => { if (!d.main) return false; const p = d.main.path; for (let i = 0; i < p.length - 1; i++) if (p[i] === a && p[i + 1] === b) return true; return false; };
     const dim = (id) => (A.story && A.story.focus && A.story.focus.length && !A.story.focus.includes(id)) || (A.pr && !A.story && !A.pr.components[id] && !String(id).startsWith("pkg:"));
@@ -98,9 +98,9 @@ window.NodeArch = (function () {
       const sel = A.sel === id, changed = A.pr && n.kind === "comp" && A.pr.components[id];
       el("rect", { x: p.x, y: p.y, width: p.w, height: p.h, rx: 12, fill: css("--node-fill"), stroke: changed ? css("--c") : sel ? css("--strong") : laneColor(p.lane), "stroke-width": changed || sel ? 2.6 : 1.4 }, g);
       el("rect", { x: p.x, y: p.y, width: p.w, height: p.h, rx: 12, fill: laneColor(p.lane), "fill-opacity": 0.08 }, g);
-      const t = el("text", { x: p.x + 14, y: p.y + (n.kind === "ext" ? 26 : 26), "font-size": 14, "font-weight": 700, fill: css("--title"), "font-family": "ui-monospace, Menlo, Consolas, monospace" }, g); t.textContent = short(n.kind === "ext" ? n.x.label : n.c.label.replace("(root)", "root files"), 24);
+      const t = el("text", { x: p.x + 14, y: p.y + (n.kind === "ext" ? 26 : 26), "font-size": 15, "font-weight": 700, fill: css("--title"), "font-family": "ui-monospace, Menlo, Consolas, monospace" }, g); t.textContent = short(n.kind === "ext" ? n.x.label : n.c.label.replace("(root)", "root files"), 22);
       if (n.kind === "comp") {
-        const sub = el("text", { x: p.x + 14, y: p.y + 47, "font-size": 11.5, fill: css("--desc") }, g);
+        const sub = el("text", { x: p.x + 14, y: p.y + 48, "font-size": 12.5, fill: css("--desc") }, g);
         sub.textContent = `${n.c.files} files · ${n.c.functions} fn` + (n.c.routes ? ` · ${n.c.routes} API` : "") + (n.c.pages ? ` · ${n.c.pages} pages` : "");
         const f = compFindings(id);
         if (f.length) { const col = SEV[worst(f)]; el("circle", { cx: p.x + p.w - 16, cy: p.y + 16, r: 11, fill: col }, g); const b = el("text", { x: p.x + p.w - 16, y: p.y + 20, "text-anchor": "middle", "font-size": 11.5, "font-weight": 800, fill: "#111" }, g); b.textContent = f.length; }
@@ -180,7 +180,7 @@ window.NodeArch = (function () {
     const list = A.sel ? f.filter((x) => x.components.includes(A.sel)) : f;
     if (!list.length) side.appendChild(h("div", "dim", A.sel ? "No findings for this component." : "Nothing found. The structure looks clean."));
     for (const x of list.slice(0, 40)) {
-      const card = h("div", "finding" + (A.finding === x.id ? " on" : ""));
+      const card = h("div", "finding" + (A.finding === x.id ? " on" : "")); card.tabIndex = 0; card.onkeydown = (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); card.click(); } };
       const top = h("div", "ftop"); const pill = h("span", "pill", x.severity); pill.style.background = SEV[x.severity]; top.append(pill, h("span", "kind", x.kind));
       card.append(top, h("div", "ft", x.title), h("div", "dim", x.detail));
       for (const fl of x.files.slice(0, 3)) card.appendChild(h("div", "row", fl.file + ":" + fl.line));
