@@ -52,4 +52,8 @@ jobs:
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
           V="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "NodeBox $V" --notes "Mac (Apple silicon): .dmg. Windows: portable .zip (no installer, no administrator rights) or .msi. The files are not code-signed yet, so macOS Gatekeeper or Windows SmartScreen may warn."
+          # patch notes = this version's section of CHANGELOG.md (Box Launcher shows them before an update)
+          awk -v v="$V" '/^## /{p=($2==v)} p' CHANGELOG.md | sed '1d' > notes.md
+          [ -s notes.md ] || { echo "No CHANGELOG.md section for $V" >&2; exit 1; }
+          printf '\nMac (Apple silicon): .dmg. Windows: portable .zip (no installer, no administrator rights) or .msi. The files are not code-signed yet, so macOS Gatekeeper or Windows SmartScreen may warn.\n' >> notes.md
+          gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "NodeBox $V" --notes-file notes.md
